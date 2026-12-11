@@ -33,6 +33,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 HOOK_TYPES_FILE    = DATA_DIR / "hook_types.json"
 CAT_OVERRIDES_FILE = DATA_DIR / "category_overrides.json"
 VIDEO_MANUAL_FILE  = DATA_DIR / "video_manual.json"
+MISSING_VIDEOS_FILE = DATA_DIR / "missing_videos.json"
 
 HOOK_TYPE_OPTIONS    = ["—", "Statement", "Kontrovers", "Mechanismus", "Regel + Zahl", "Beweis", "Vergleich"]
 CATEGORIES_AVAILABLE = ["Color", "Typography", "Layout", "Psychology", "Brand", "Packaging", "Components", "Performance", "Other"]
@@ -59,6 +60,34 @@ TikTok Studio → Analytics → Tab „Übersicht" → Scroll runter zu „Zusch
 
 # ── HELPERS ──────────────────────────────────────────────────────────────────
 
+def read_tiktok_csv(text):
+    """TikTok setzt jedes Feld in "…", escaped aber Anführungszeichen im Titel nicht
+    (z. B. ...the "Natural Zone", ...). Ein normaler CSV-Parser verwirft solche Zeilen.
+    Daher: Zeilen an '","' trennen; überzählige Teile gehören zum Titel (Spalte 2)."""
+    lines = [l for l in text.splitlines() if l.strip()]
+    if not lines:
+        return pd.DataFrame()
+    def split(line):
+        s = line.strip()
+        if s.startswith('"') and s.endswith('"'):
+            s = s[1:-1]
+        return s.split('","')
+    header = split(lines[0])
+    n = len(header)
+    rows, buf = [], ''
+    for line in lines[1:]:
+        buf = f"{buf}\n{line}" if buf else line
+        parts = split(buf)
+        if not buf.rstrip().endswith('"') or len(parts) < n:
+            continue  # mehrzeiliges Feld → nächste Zeile anhängen
+        if len(parts) > n and n >= 2:
+            extra = len(parts) - n
+            parts = [parts[0], '","'.join(parts[1:2 + extra])] + parts[2 + extra:]
+        rows.append(parts)
+        buf = ''
+    return pd.DataFrame(rows, columns=header)
+
+
 def extract_csvs_from_zip(zip_file):
     extracted = {}
     try:
@@ -68,8 +97,7 @@ def extract_csvs_from_zip(zip_file):
                     filename = os.path.basename(file).lower()
                     with z.open(file) as f:
                         try:
-                            df = pd.read_csv(f, encoding='utf-8-sig', quotechar='"',
-                                             skipinitialspace=True, on_bad_lines='skip', engine='python')
+                            df = read_tiktok_csv(f.read().decode('utf-8-sig'))
                             if   'content'           in filename: extracted['content']           = df
                             elif 'overview'          in filename: extracted['overview']          = df
                             elif 'viewer'            in filename: extracted['viewers']           = df
@@ -479,6 +507,52 @@ def save_video_manual(data):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
+def load_missing_videos():
+    """Videos, die in keinem TikTok-Export auftauchen (Export hat max. 15 Zeilen,
+    schwache Videos fallen raus). Liste von {date: 'YYYY-MM-DD', title, views}."""
+    if MISSING_VIDEOS_FILE.exists():
+        with open(MISSING_VIDEOS_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    return []
+
+
+def save_missing_videos(data):
+    with open(MISSING_VIDEOS_FILE, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def video_pool(content_df, missing_videos):
+    """Alle bekannten Videos: Export + manuell nachgetragene. Spalten: Posted Date,
+    Video Views, Video Link, Video Title, Manuell."""
+    cols = ['Posted Date', 'Video Views', 'Video Link', 'Video Title']
+    exp = content_df[[c for c in cols if c in content_df.columns]].copy() if content_df is not None \
+        else pd.DataFrame(columns=cols)
+    exp = exp[exp['Posted Date'].notna()]
+    exp['Manuell'] = False
+    man = pd.DataFrame([{
+        'Posted Date': pd.to_datetime(m['date']),
+        'Video Views': float(m.get('views') or 0),
+        'Video Link':  f"manuell:{m['date']}:{m.get('title', '')}",
+        'Video Title': m.get('title') or 'Video',
+        'Manuell':     True,
+    } for m in (missing_videos or []) if m.get('date')], columns=cols + ['Manuell'])
+    return pd.concat([exp, man], ignore_index=True) if len(man) else exp
+
+
+def posting_gaps(pool, week_start, n_weeks=8):
+    """Kalenderwochen (Mo–So) vor week_start mit weniger Videos als üblich.
+    Üblich = Median der Videos pro Woche über die n_weeks Wochen davor."""
+    ws = week_start.replace(hour=0, minute=0, second=0, microsecond=0)
+    ws = ws - timedelta(days=ws.weekday())
+    weeks = [ws - timedelta(weeks=i) for i in range(n_weeks, 0, -1)]
+    dates = pool['Posted Date'] if len(pool) else pd.Series([], dtype='datetime64[ns]')
+    counts = [int(((dates >= w) & (dates < w + timedelta(days=7))).sum()) for w in weeks]
+    if not any(counts):
+        return [], 0
+    typical = int(pd.Series(counts).median())
+    return [(w, c) for w, c in zip(weeks, counts) if c < typical], typical
+
+
 def apply_cat_overrides(df, overrides):
     if not overrides or 'Video Link' not in df.columns:
         return df
@@ -581,7 +655,7 @@ def _gender_str(gender_df):
 
 
 def build_callout(filtered_df, viewers_df, followers_df, activity_df, now, hook_types, video_manual=None,
-                  custom_range=None, content_df=None, gender_df=None, territories_df=None):
+                  custom_range=None, content_df=None, gender_df=None, territories_df=None, missing_videos=None):
     video_manual = video_manual or {}
     today = now.strftime("%d.%m.%Y")
 
@@ -591,7 +665,9 @@ def build_callout(filtered_df, viewers_df, followers_df, activity_df, now, hook_
         week_end   = custom_range[1].replace(hour=23, minute=59, second=59)
     else:
         week_start, week_end = last_full_week(now)
-    span       = week_end - week_start
+    # Ganze Kalendertage: week_end ist 23:59:59, also ohne +1 Tag würde die Vorwoche
+    # erst um 00:00:01 starten und Videos vom Montag (Posted Date 00:00) verlieren.
+    span       = timedelta(days=(week_end.date() - week_start.date()).days + 1)
     prev_start = week_start - span
     vids = filtered_df.sort_values('Posted Date').copy()
     n_vids = len(vids)
@@ -633,20 +709,21 @@ def build_callout(filtered_df, viewers_df, followers_df, activity_df, now, hook_
     def _fol_growth(start, end):
         if followers_df is None or len(followers_df) == 0 or 'Daily Growth' not in followers_df.columns:
             return None
-        w = followers_df[(followers_df['Date'] > start) & (followers_df['Date'] <= end)]
+        w = followers_df[(followers_df['Date'] >= start) & (followers_df['Date'] < end)]
         return int(w['Daily Growth'].sum()) if len(w) else None
 
     def _returning(start, end):
         if viewers_df is None or len(viewers_df) == 0:
             return None, None
-        w = viewers_df[(viewers_df['Date'] > start) & (viewers_df['Date'] <= end)]
+        w = viewers_df[(viewers_df['Date'] >= start) & (viewers_df['Date'] < end)]
         total = w['Total'].sum()
         if total <= 0:
             return None, None
         return w['Returning'].sum() / total * 100, w['New'].sum() / total * 100
 
-    fol_cur, fol_prev = _fol_growth(week_start, week_end), _fol_growth(prev_start, week_start)
-    ret_cur, new_cur  = _returning(week_start, week_end)
+    week_end_excl = week_start + span   # [start, end) — ganze Tage Mo–So
+    fol_cur, fol_prev = _fol_growth(week_start, week_end_excl), _fol_growth(prev_start, week_start)
+    ret_cur, new_cur  = _returning(week_start, week_end_excl)
     ret_prev, _       = _returning(prev_start, week_start)
 
     post_time_str = "___"
@@ -706,6 +783,10 @@ def build_callout(filtered_df, viewers_df, followers_df, activity_df, now, hook_
             checks.append(f"TT New Followers: Σ Videos {int(cur['tt_fol_videos'])} vs. Konto {fol_cur:+d} → {diff} über ältere Videos/Profil")
         elif diff < 0:
             checks.append(f"TT New Followers: Σ Videos {int(cur['tt_fol_videos'])} > Konto {fol_cur:+d} → {-diff} Entfolgungen gegengerechnet")
+    gaps, typical = posting_gaps(video_pool(content_df, missing_videos), week_start)
+    for gw, gc in gaps:
+        checks.append(f"KW {gw.isocalendar()[1]} ({fmt_date(gw, 'numeric')}–{fmt_date(gw + timedelta(days=6), 'numeric')}): "
+                      f"{gc} Video(s) gefunden, üblich {typical} → fehlende Videos nachtragen, sonst Median zu hoch")
     missing = {}
     labels = {'laenge': 'Länge', 'watch': 'Ø Watch', 'fyp': 'FYP', 'ig_views': 'IG Views', 'tt_followers': 'TT Follower'}
     for _, r in vids.iterrows():
@@ -720,11 +801,13 @@ def build_callout(filtered_df, viewers_df, followers_df, activity_df, now, hook_
 
     # ── Einordnung vs. Durchschnitt ──────────────────────────────────────────
     base_tt, base_ig, base_n = None, None, 0
+    base_manual = 0
     if content_df is not None and n_vids:
         first_post = vids['Posted Date'].min()
-        before = content_df[content_df['Posted Date'].notna() & (content_df['Posted Date'] < first_post)] \
-            .sort_values('Posted Date', ascending=False).head(8)
+        pool = video_pool(content_df, missing_videos)
+        before = pool[pool['Posted Date'] < first_post].sort_values('Posted Date', ascending=False).head(8)
         base_n = len(before)
+        base_manual = int(before['Manuell'].sum())
         if base_n:
             base_tt = float(before['Video Views'].median())
             ig_hist = [_mnum(video_manual.get(l, {}).get('ig_views')) for l in before['Video Link']]
@@ -732,6 +815,8 @@ def build_callout(filtered_df, viewers_df, followers_df, activity_df, now, hook_
             if len(ig_hist) >= 3:
                 base_ig = float(pd.Series(ig_hist).median())
     base_label = f"TT: Median der {base_n} Videos vor der Woche = {_fmt_int(base_tt)}" if base_tt else "TT: ___"
+    if base_tt and base_manual:
+        base_label += f" (davon {base_manual} manuell nachgetragen)"
     base_label += f" · IG: Median = {_fmt_int(base_ig)}" if base_ig else " · IG: \"Deine üblichen Reels\"-Linie"
 
     # ── Pro-Video-Teile ──────────────────────────────────────────────────────
@@ -1647,9 +1732,50 @@ def main():
             save_hook_types(hook_types)
             st.toast("✅ Hook-Typ gespeichert")
 
+        # ── Fehlende Videos (nicht im Export) ────────────────────────────────
+        missing_videos = load_missing_videos()
+        cw_start = custom_range[0] if (period == 'Custom' and custom_range) else last_full_week(now)[0]
+        gaps, typical = posting_gaps(video_pool(content_df, missing_videos), cw_start)
+        if gaps:
+            st.warning("⚠️ Weniger Videos als üblich (" + str(typical) + "/Woche) in: " +
+                       ", ".join(f"{fmt_date(w, 'numeric')}–{fmt_date(w + timedelta(days=6), 'numeric')} ({c})" for w, c in gaps) +
+                       ". Schwache Videos fehlen oft im Export → unten nachtragen, sonst ist der Median zu hoch.")
+        with st.expander(f"➕ Fehlende Videos nachtragen ({len(missing_videos)} eingetragen)", expanded=bool(gaps)):
+            st.caption("Nur für Median/Einordnung und die Lücken-Warnung. Views = Wert, mit dem du vergleichst "
+                       "(z. B. Momentaufnahme aus dem Callout).")
+            mc = st.columns([2, 4, 2, 1])
+            with mc[0]:
+                mv_date = st.date_input("Datum", value=cw_start.date() - timedelta(days=1), key="mv_date")
+            with mc[1]:
+                mv_title = st.text_input("Kurzname", key="mv_title", placeholder="Font Roles")
+            with mc[2]:
+                mv_views = st.text_input("TT Views", key="mv_views", placeholder="1,121")
+            with mc[3]:
+                st.write("")
+                if st.button("Hinzufügen", key="mv_add"):
+                    v = _mnum(mv_views)
+                    if v is None or not mv_title.strip():
+                        st.error("Kurzname und Views angeben.")
+                    else:
+                        missing_videos.append({'date': mv_date.isoformat(), 'title': mv_title.strip(), 'views': int(v)})
+                        missing_videos.sort(key=lambda m: m['date'])
+                        save_missing_videos(missing_videos)
+                        st.rerun()
+            exp_dates = set(content_df['Posted Date'].dropna().dt.date)
+            for i, m in enumerate(missing_videos):
+                d = pd.to_datetime(m['date'])
+                rc = st.columns([6, 1])
+                dup = " · ⚠️ an dem Tag gibt es auch ein Export-Video, evtl. doppelt" if d.date() in exp_dates else ""
+                rc[0].markdown(f"{fmt_date(d, 'weekday')} · **{m.get('title', '')}** · {int(m.get('views') or 0):,} Views{dup}")
+                if rc[1].button("Löschen", key=f"mv_del_{i}"):
+                    missing_videos.pop(i)
+                    save_missing_videos(missing_videos)
+                    st.rerun()
+
         callout = build_callout(filtered_df, viewers_df, followers_df, activity_df, now, hook_types, video_manual,
                                 custom_range=custom_range if period == 'Custom' else None,
-                                content_df=content_df, gender_df=gender_df, territories_df=territories_df)
+                                content_df=content_df, gender_df=gender_df, territories_df=territories_df,
+                                missing_videos=missing_videos)
         st.caption("___ = noch nachtragen (IG-Kontowerte, Notizen, Test). Status-Pfeile = Trend vs. Vorwoche.")
         st.code(callout, language=None)
     elif callout_mode == 'monthly':

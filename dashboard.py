@@ -292,9 +292,8 @@ def get_follower_growth(followers_df, period, now, custom_range=None):
         label  = f"+{growth} ({fmt_date(start,'numeric')}–{fmt_date(end,'numeric')})"
         d_from, d_to = window['Date'].min(), window['Date'].max()
     elif period == 'Last 7 Days':
-        max_date = fs['Date'].max()
-        cutoff   = max_date - timedelta(days=7)
-        window   = fs[fs['Date'] > cutoff]
+        w_start, w_end = last_full_week(now)
+        window   = fs[(fs['Date'] >= w_start) & (fs['Date'] <= w_end)]
         growth   = int(window['Daily Growth'].sum())
         d_from, d_to = window['Date'].min(), window['Date'].max()
         label = f"+{growth} ({fmt_date(d_from,'numeric')}–{fmt_date(d_to,'numeric')})"
@@ -328,6 +327,16 @@ def get_avg_daily_views(overview_df, period_filter_start=None):
     return int(real['Views'].mean())
 
 
+def last_full_week(now):
+    """Letzte abgeschlossene Kalenderwoche (Mo 00:00 – So 23:59:59) relativ zum Datenstand.
+    Ist `now` selbst ein Sonntag, zählt diese Woche als abgeschlossen."""
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    week_end_day = day - timedelta(days=(day.weekday() + 1) % 7)   # letzter Sonntag <= now
+    week_start = week_end_day - timedelta(days=6)
+    week_end = week_end_day.replace(hour=23, minute=59, second=59)
+    return week_start, week_end
+
+
 def apply_period_filter(content_df, period, now, custom_range=None):
     if period == 'Custom' and custom_range:
         start, end = custom_range
@@ -337,21 +346,20 @@ def apply_period_filter(content_df, period, now, custom_range=None):
                               (content_df['Posted Date'] <= end_of_day)].copy()
         return filtered, start, None
     elif period == 'Last 7 Days':
-        cutoff_24h   = now - timedelta(hours=24)
-        period_start = now - timedelta(days=7)
-        base = content_df[
+        period_start, period_end = last_full_week(now)
+        filtered = content_df[
             content_df['Posted Date'].notna() &
             (content_df['Posted Date'] >= period_start) &
-            (content_df['Posted Date'] <= cutoff_24h)
-        ].copy()
-        n_excluded = len(content_df[
+            (content_df['Posted Date'] <= period_end)
+        ].sort_values('Posted Date', ascending=False).copy()
+        n_later = len(content_df[
             content_df['Posted Date'].notna() &
-            (content_df['Posted Date'] > cutoff_24h)
+            (content_df['Posted Date'] > period_end)
         ])
-        filtered = base.sort_values('Posted Date', ascending=False).head(3)
-        hint = "<strong>Letzte 3 Videos (>24h)</strong>"
-        if n_excluded > 0:
-            hint += f" · {n_excluded} Video(s) <24h ausgeschlossen"
+        hint = (f"<strong>Letzte Woche: {fmt_date(period_start,'numeric')}–{fmt_date(period_end,'numeric')}"
+                f" · {len(filtered)} Video(s)</strong>")
+        if n_later > 0:
+            hint += f" · {n_later} Video(s) aus der laufenden Woche ausgeschlossen"
         return filtered, period_start, hint
     elif period == 'Last 30 Days':
         period_start = now - timedelta(days=30)
@@ -582,8 +590,7 @@ def build_callout(filtered_df, viewers_df, followers_df, activity_df, now, hook_
         week_start = custom_range[0]
         week_end   = custom_range[1].replace(hour=23, minute=59, second=59)
     else:
-        week_start = now - timedelta(days=7)
-        week_end   = now.replace(hour=23, minute=59, second=59)
+        week_start, week_end = last_full_week(now)
     span       = week_end - week_start
     prev_start = week_start - span
     vids = filtered_df.sort_values('Posted Date').copy()
@@ -1127,6 +1134,7 @@ def main():
     # ── PERIOD FILTER ─────────────────────────────────────────────────────────
     period = st.radio("📅 Period",
                       ['All Time', 'Last 3 Months', 'Last 30 Days', 'Last 7 Days', 'Custom'],
+                      format_func=lambda p: 'Letzte Woche (Mo–So)' if p == 'Last 7 Days' else p,
                       horizontal=True)
 
     custom_range = None
@@ -1231,7 +1239,7 @@ def main():
     st.subheader("📊 Overview")
     col1, col2, col3, col4 = st.columns(4)
     with col1:
-        label = "Total Views (3 Videos)" if period == 'Last 7 Days' else "Total Views"
+        label = f"Total Views ({len(filtered_df)} Videos)" if period == 'Last 7 Days' else "Total Views"
         st.metric(label, f"{int(filtered_df['Video Views'].sum()):,}")
     with col2:
         if followers_df is not None:
@@ -1384,7 +1392,7 @@ def main():
 
     # ── TOP VIDEOS ────────────────────────────────────────────────────────────
     top_label = {
-        'Last 7 Days':   '🏆 Analysierte Videos (letzte 3, >24h)',
+        'Last 7 Days':   f"🏆 Analysierte Videos — letzte Woche ({fmt_date(last_full_week(now)[0],'numeric')}–{fmt_date(last_full_week(now)[1],'numeric')})",
         'Last 30 Days':  '🏆 Top Videos — letzte 30 Tage',
         'Last 3 Months': '🏆 Top Videos — letztes Quartal',
         'All Time':      '🏆 Top Videos — All Time',
@@ -1396,7 +1404,7 @@ def main():
                  'Saves', 'Save Rate', 'Category']
     _top_cols = [c for c in _top_cols if c in filtered_df.columns]
     top_n = filtered_df.sort_values('Video Views', ascending=False).head(
-        4 if period == 'Last 7 Days' else 5
+        max(len(filtered_df), 1) if period == 'Last 7 Days' else 5
     )[_top_cols].copy()
     top_n['Posted Date']     = top_n['Posted Date'].apply(lambda d: fmt_date(d, 'weekday'))
     top_n['Video Views']     = top_n['Video Views'].apply(lambda x: f"{int(x):,}")
